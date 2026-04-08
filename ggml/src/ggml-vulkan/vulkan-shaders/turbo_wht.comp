@@ -1,0 +1,67 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n_groups;
+    uint direction;
+    uint has_scale;
+    uint group_size;
+} p;
+
+layout(binding = 0) readonly buffer SrcBuf { float src[]; };
+layout(binding = 1) readonly buffer ScaleBuf { float scale_inv[]; };
+layout(binding = 2) writeonly buffer DstBuf { float dst[]; };
+
+const float turbo_wht_s1[128] = float[128](
+    -1,1,1,-1,-1,1,-1,1,-1,-1,1,1,1,1,1,1,1,-1,1,-1,1,-1,-1,1,1,1,-1,1,1,-1,-1,-1,-1,1,1,-1,1,1,-1,1,-1,1,1,-1,-1,1,-1,1,1,1,1,-1,-1,-1,-1,-1,1,-1,1,1,1,1,-1,1,-1,-1,1,-1,-1,-1,1,-1,-1,-1,1,-1,-1,-1,1,1,1,-1,-1,1,1,1,-1,-1,1,1,-1,1,1,-1,1,-1,-1,1,1,-1,1,-1,1,-1,1,1,1,1,-1,1,-1,1,1,-1,1,1,-1,-1,-1,-1,-1,1,1,-1,1,1,-1,1
+);
+
+const float turbo_wht_s2[128] = float[128](
+    1,1,1,1,-1,1,1,-1,1,-1,-1,-1,1,-1,-1,-1,1,1,-1,-1,1,-1,1,-1,1,-1,-1,1,-1,1,1,1,1,1,-1,-1,-1,1,-1,-1,-1,-1,-1,-1,1,1,1,-1,1,-1,1,1,1,-1,-1,1,-1,-1,-1,-1,-1,-1,1,1,1,-1,1,-1,-1,-1,-1,1,-1,1,-1,1,-1,-1,1,1,-1,1,-1,1,1,-1,1,-1,-1,-1,-1,1,-1,-1,1,-1,1,-1,1,1,1,-1,-1,1,-1,1,-1,1,1,-1,-1,1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,-1,-1,-1,1,-1
+);
+
+shared float x[128];
+
+void main() {
+    const uint g = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x;
+    const uint t = gl_LocalInvocationID.x;
+
+    if (g >= p.n_groups || t >= p.group_size) {
+        return;
+    }
+
+    const uint base = g * p.group_size;
+
+    x[t] = src[base + t];
+
+    if (p.direction == 0u && p.has_scale != 0u) {
+        x[t] *= scale_inv[t];
+    }
+
+    x[t] *= (p.direction == 0u) ? turbo_wht_s1[t] : turbo_wht_s2[t];
+    barrier();
+
+    if ((t & 1u) == 0u) { float a = x[t], b = x[t + 1u]; x[t] = a + b; x[t + 1u] = a - b; }
+    barrier();
+    if ((t & 3u) < 2u) { float a = x[t], b = x[t + 2u]; x[t] = a + b; x[t + 2u] = a - b; }
+    barrier();
+    if ((t & 7u) < 4u) { float a = x[t], b = x[t + 4u]; x[t] = a + b; x[t + 4u] = a - b; }
+    barrier();
+    if ((t & 15u) < 8u) { float a = x[t], b = x[t + 8u]; x[t] = a + b; x[t + 8u] = a - b; }
+    barrier();
+    if ((t & 31u) < 16u) { float a = x[t], b = x[t + 16u]; x[t] = a + b; x[t + 16u] = a - b; }
+    barrier();
+    if ((t & 63u) < 32u) { float a = x[t], b = x[t + 32u]; x[t] = a + b; x[t + 32u] = a - b; }
+    barrier();
+    if ((t & 127u) < 64u) { float a = x[t], b = x[t + 64u]; x[t] = a + b; x[t + 64u] = a - b; }
+    barrier();
+
+    float v = x[t] * 0.08838834764831845f * ((p.direction == 0u) ? turbo_wht_s2[t] : turbo_wht_s1[t]);
+
+    if (p.direction == 1u && p.has_scale != 0u) {
+        v *= scale_inv[t];
+    }
+
+    dst[base + t] = v;
+}

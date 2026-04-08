@@ -812,6 +812,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_argsort_large_f32[num_argsort_pipelines];
     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
     vk_pipeline pipeline_sum_rows_f32;
+    vk_pipeline pipeline_turbo_wht_f32;
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
     vk_pipeline pipeline_cumsum_multipass1_f32;
@@ -1568,6 +1569,13 @@ struct vk_op_sum_rows_push_constants
     uint32_t misalign_offsets;
     uint32_t ne0_12mp, ne0_12L;
     uint32_t ne0_1mp, ne0_1L;
+};
+
+struct vk_op_turbo_wht_push_constants {
+    uint32_t n_groups;
+    uint32_t direction;
+    uint32_t has_scale;
+    uint32_t group_size;
 };
 
 static vk_op_sum_rows_push_constants vk_op_sum_rows_push_constants_init(const ggml_tensor * src, const ggml_tensor * dst, int64_t n_cols) {
@@ -4322,7 +4330,10 @@ static void ggml_vk_load_shaders(vk_device& device) {
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_Q5_0], "set_rows_q5_0" #itype, set_rows_q5_0 ## itype ## rte ## _len, set_rows_q5_0 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_Q5_1], "set_rows_q5_1" #itype, set_rows_q5_1 ## itype ## rte ## _len, set_rows_q5_1 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_Q8_0], "set_rows_q8_0" #itype, set_rows_q8_0 ## itype ## rte ## _len, set_rows_q8_0 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
-        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_IQ4_NL], "set_rows_iq4_nl" #itype, set_rows_iq4_nl ## itype ## rte ## _len, set_rows_iq4_nl ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_IQ4_NL], "set_rows_iq4_nl" #itype, set_rows_iq4_nl ## itype ## rte ## _len, set_rows_iq4_nl ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_TURBO2_0], "set_rows_turbo2_0" #itype, set_rows_turbo2_0 ## itype ## rte ## _len, set_rows_turbo2_0 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_TURBO3_0], "set_rows_turbo3_0" #itype, set_rows_turbo3_0 ## itype ## rte ## _len, set_rows_turbo3_0 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_TURBO4_0], "set_rows_turbo4_0" #itype, set_rows_turbo4_0 ## itype ## rte ## _len, set_rows_turbo4_0 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
 
     if (device->float_controls_rte_fp16) {
         SET_ROWS(_i32, _rte)
@@ -4556,6 +4567,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_turbo_wht_f32, "turbo_wht_f32", turbo_wht_f32_len, turbo_wht_f32_data, "main", 3, sizeof(vk_op_turbo_wht_push_constants), {1, 1, 1}, {}, 1);
 
     const uint32_t cumsum_elem_per_thread = (device->vendor_id == VK_VENDOR_ID_AMD || device->vendor_id == VK_VENDOR_ID_INTEL) ? 2 : 4;
     ggml_vk_create_pipeline(device, device->pipeline_cumsum_f32,       "cumsum_f32", cumsum_f32_len, cumsum_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { 256, device->subgroup_size, cumsum_elem_per_thread }, 1, true, true, device->subgroup_size);
@@ -9511,6 +9523,15 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             }
         }
         return nullptr;
+    case GGML_OP_TURBO_WHT:
+        if (src0->type == GGML_TYPE_F32 && (src1 == nullptr || src1->type == GGML_TYPE_F32) && dst->type == GGML_TYPE_F32) {
+            const int direction = ggml_get_op_params_i32(dst, 0);
+            const int group_size = ggml_get_op_params_i32(dst, 1);
+            if ((direction == 0 || direction == 1) && group_size == 128) {
+                return ctx->device->pipeline_turbo_wht_f32;
+            }
+        }
+        return nullptr;
     case GGML_OP_SOLVE_TRI:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
 
@@ -9985,6 +10006,18 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             }
         } else {
             GGML_ABORT("invalid push constant type for CONV_2D");
+        }
+        break;
+    case GGML_OP_TURBO_WHT:
+        {
+            const uint32_t n_groups = ggml_get_op_params_i32(dst, 1) > 0 ? (uint32_t)(ggml_nelements(src0) / ggml_get_op_params_i32(dst, 1)) : 0;
+            if (n_groups > 262144) {
+                elements = { 512, 512, CEIL_DIV(n_groups, 262144) };
+            } else if (n_groups > 512) {
+                elements = { 512, CEIL_DIV(n_groups, 512), 1 };
+            } else {
+                elements = { n_groups, 1, 1 };
+            }
         }
         break;
     case GGML_OP_ADD:
@@ -11497,6 +11530,46 @@ static void ggml_vk_mean(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     vk_op_sum_rows_push_constants p = vk_op_sum_rows_push_constants_init(src0, dst, src0->ne[0]);
     p.weight = 1.0f / (float)src0->ne[0];
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_MEAN, p);
+}
+
+static void ggml_vk_turbo_wht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int direction = ggml_get_op_params_i32(dst, 0);
+    const int group_size = ggml_get_op_params_i32(dst, 1);
+
+    if (src0->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        GGML_ABORT("ggml_vulkan: TURBO_WHT supports only F32 src0/dst");
+    }
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(dst)) {
+        GGML_ABORT("ggml_vulkan: TURBO_WHT requires contiguous src0/dst");
+    }
+    if (src1 != nullptr) {
+        if (src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
+            GGML_ABORT("ggml_vulkan: TURBO_WHT scale must be contiguous F32");
+        }
+        if (ggml_nelements(src1) < 128) {
+            GGML_ABORT("ggml_vulkan: TURBO_WHT scale must contain at least 128 elements");
+        }
+    }
+    if (direction != 0 && direction != 1) {
+        GGML_ABORT("ggml_vulkan: TURBO_WHT supports only direction=0/1");
+    }
+    if (group_size != 128) {
+        GGML_ABORT("ggml_vulkan: TURBO_WHT currently supports only group_size=128");
+    }
+    if (src0->ne[0] % group_size != 0) {
+        GGML_ABORT("ggml_vulkan: TURBO_WHT requires src0->ne[0] divisible by group_size");
+    }
+
+    const uint32_t n_groups = (uint32_t)(ggml_nelements(src0) / group_size);
+    const bool has_scale = src1 != nullptr;
+    const ggml_tensor * scale = has_scale ? src1 : src0;
+
+    ggml_vk_op_f32<vk_op_turbo_wht_push_constants>(ctx, subctx, src0, scale, nullptr, nullptr, dst, GGML_OP_TURBO_WHT, {
+        n_groups,
+        (uint32_t)direction,
+        (uint32_t)has_scale,
+        (uint32_t)group_size,
+    });
 }
 
 static void ggml_vk_cumsum(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
@@ -13128,6 +13201,10 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         break;
     case GGML_OP_CUMSUM:
         ggml_vk_cumsum(ctx, compute_ctx, src0, node);
+
+        break;
+    case GGML_OP_TURBO_WHT:
+        ggml_vk_turbo_wht(ctx, compute_ctx, src0, src1, node);
 
         break;
     case GGML_OP_MEAN:
@@ -15409,6 +15486,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
                     case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_TURBO2_0:
+                    case GGML_TYPE_TURBO3_0:
+                    case GGML_TYPE_TURBO4_0:
                         return true;
                     default:
                         return false;
@@ -15592,6 +15672,38 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]);
                 }
                 return false;
+            }
+        case GGML_OP_TURBO_WHT:
+            {
+                const ggml_tensor * src0 = op->src[0];
+                const ggml_tensor * src1 = op->src[1];
+
+                if (src0 == nullptr || src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(op)) {
+                    return false;
+                }
+                const int direction = ggml_get_op_params_i32(op, 0);
+                const int group_size = ggml_get_op_params_i32(op, 1);
+
+                if ((direction != 0 && direction != 1) || group_size != 128) {
+                    return false;
+                }
+                if (src0->ne[0] % group_size != 0) {
+                    return false;
+                }
+
+                if (src1 != nullptr) {
+                    if (src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
+                        return false;
+                    }
+                    if (ggml_nelements(src1) < group_size) {
+                        return false;
+                    }
+                }
+
+                return true;
             }
         case GGML_OP_SOLVE_TRI:
             {
@@ -16476,6 +16588,8 @@ static void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph *
             tensor_clone = ggml_sum_rows(ggml_ctx, src_clone[0]);
         } else if (tensor->op == GGML_OP_CUMSUM) {
             tensor_clone = ggml_cumsum(ggml_ctx, src_clone[0]);
+        } else if (tensor->op == GGML_OP_TURBO_WHT) {
+            tensor_clone = ggml_turbo_wht(ggml_ctx, src_clone[0], ggml_get_op_params_i32(tensor, 0), ggml_get_op_params_i32(tensor, 1), src_clone[1]);
         } else if (tensor->op == GGML_OP_MEAN) {
             tensor_clone = ggml_mean(ggml_ctx, src_clone[0]);
         } else if (tensor->op == GGML_OP_ARGMAX) {

@@ -232,6 +232,132 @@ void quantize(uint dst_idx, uint src_idx)
 }
 #endif
 
+#if defined(DATA_A_TURBO2_0)
+void quantize(uint dst_idx, uint src_idx)
+{
+    const float c2[4] = float[4](-0.133462, -0.039994, 0.039994, 0.133462);
+
+    float norm_sq = 0.0;
+    [[unroll]] for (int j = 0; j < QUANT_K_TURBO2_0; ++j) {
+        const float v = data_s[src_idx + j];
+        norm_sq += v*v;
+    }
+    const float grp_norm = sqrt(norm_sq);
+    const float inv_norm = grp_norm > 1e-10 ? 1.0/grp_norm : 0.0;
+
+    [[unroll]] for (int q = 0; q < QUANT_K_TURBO2_0/4; ++q) {
+        data_q[dst_idx].qs[q] = uint8_t(0);
+    }
+
+    float recon_sq = 0.0;
+    [[unroll]] for (int j = 0; j < QUANT_K_TURBO2_0; ++j) {
+        const float v = data_s[src_idx + j] * inv_norm;
+        uint idx = 0;
+        float best = abs(v - c2[0]);
+        [[unroll]] for (int k = 1; k < 4; ++k) {
+            const float d = abs(v - c2[k]);
+            if (d < best) { best = d; idx = uint(k); }
+        }
+        data_q[dst_idx].qs[j / 4] |= uint8_t((idx & 0x3u) << ((j % 4) * 2));
+        recon_sq += c2[idx] * c2[idx];
+    }
+
+    const float recon_norm = sqrt(recon_sq);
+    const float corrected = recon_norm > 1e-10 ? grp_norm / recon_norm : grp_norm;
+    data_q[dst_idx].norm = float16_t(corrected);
+}
+#endif
+
+#if defined(DATA_A_TURBO3_0)
+void quantize(uint dst_idx, uint src_idx)
+{
+    const float c3[8] = float[8](-0.190685, -0.117832, -0.065717, -0.021460, 0.021460, 0.065717, 0.117832, 0.190685);
+
+    float norm_sq = 0.0;
+    [[unroll]] for (int j = 0; j < QUANT_K_TURBO3_0; ++j) {
+        const float v = data_s[src_idx + j];
+        norm_sq += v*v;
+    }
+    const float grp_norm = sqrt(norm_sq);
+    const float inv_norm = grp_norm > 1e-10 ? 1.0/grp_norm : 0.0;
+
+    [[unroll]] for (int q = 0; q < QUANT_K_TURBO3_0/4; ++q) {
+        data_q[dst_idx].qs[q] = uint8_t(0);
+    }
+    [[unroll]] for (int q = 0; q < QUANT_K_TURBO3_0/8; ++q) {
+        data_q[dst_idx].signs[q] = uint8_t(0);
+    }
+
+    float recon_sq = 0.0;
+    [[unroll]] for (int j = 0; j < QUANT_K_TURBO3_0; ++j) {
+        const float v = data_s[src_idx + j] * inv_norm;
+        uint idx = 0;
+        float best = abs(v - c3[0]);
+        [[unroll]] for (int k = 1; k < 8; ++k) {
+            const float d = abs(v - c3[k]);
+            if (d < best) { best = d; idx = uint(k); }
+        }
+
+        data_q[dst_idx].qs[j / 4] |= uint8_t((idx & 0x3u) << ((j % 4) * 2));
+        if ((idx & 0x4u) != 0u) {
+            data_q[dst_idx].signs[j / 8] |= uint8_t(1u << (j % 8));
+        }
+        recon_sq += c3[idx] * c3[idx];
+    }
+
+    const float recon_norm = sqrt(recon_sq);
+    const float corrected = recon_norm > 1e-10 ? grp_norm / recon_norm : grp_norm;
+    data_q[dst_idx].norm = float16_t(corrected);
+}
+#endif
+
+#if defined(DATA_A_TURBO4_0)
+void quantize(uint dst_idx, uint src_idx)
+{
+    const float c4[16] = float[16](
+        -0.173926, -0.117195, -0.089527, -0.068756,
+        -0.051262, -0.035597, -0.020989, -0.006938,
+         0.006938,  0.020989,  0.035597,  0.051262,
+         0.068756,  0.089527,  0.117195,  0.173926
+    );
+
+    float norm_sq = 0.0;
+    [[unroll]] for (int j = 0; j < QUANT_K_TURBO4_0; ++j) {
+        const float v = data_s[src_idx + j];
+        norm_sq += v*v;
+    }
+    const float grp_norm = sqrt(norm_sq);
+    const float inv_norm = grp_norm > 1e-10 ? 1.0/grp_norm : 0.0;
+
+    [[unroll]] for (int q = 0; q < QUANT_K_TURBO4_0/2; ++q) {
+        data_q[dst_idx].qs[q] = uint8_t(0);
+    }
+
+    float recon_sq = 0.0;
+    [[unroll]] for (int j = 0; j < QUANT_K_TURBO4_0; ++j) {
+        const float v = data_s[src_idx + j] * inv_norm;
+        uint idx = 0;
+        float best = abs(v - c4[0]);
+        [[unroll]] for (int k = 1; k < 16; ++k) {
+            const float d = abs(v - c4[k]);
+            if (d < best) { best = d; idx = uint(k); }
+        }
+
+        if ((j & 1) == 0) {
+            data_q[dst_idx].qs[j / 2] = uint8_t(idx & 0xFu);
+        } else {
+            data_q[dst_idx].qs[j / 2] |= uint8_t((idx & 0xFu) << 4);
+        }
+        recon_sq += c4[idx] * c4[idx];
+    }
+
+    const float recon_norm = sqrt(recon_sq);
+    const float corrected = recon_norm > 1e-10 ? grp_norm / recon_norm : grp_norm;
+    data_q[dst_idx].norm = float16_t(corrected);
+    data_q[dst_idx].rnorm = float16_t(0.0);
+}
+#endif
+
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 void quantize(uint dst_idx, uint src_idx)
 {
